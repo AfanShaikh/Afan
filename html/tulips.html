@@ -1,0 +1,687 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tulip 3D</title>
+<style>
+html,body{margin:0;height:100%;background:#000;overflow:hidden}
+canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
+#hint{position:fixed;left:14px;bottom:12px;color:#777;font:12px system-ui}
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div id="hint">MOVE MOUSE TO ROTATE · SPACE TO PAUSE</div>
+<script>
+"use strict";
+const TAU=Math.PI*2,cv=document.getElementById("gl");
+const gl=cv.getContext("webgl",{antialias:true,alpha:false});
+if(!gl)throw new Error("WebGL not supported");
+
+let _s=20261130;
+function rand(){_s=(_s*1664525+1013904223)>>>0;return _s/4294967296;}
+const rnd=(a,b)=>a+rand()*(b-a);
+const clamp=(x,a=0,b=1)=>Math.max(a,Math.min(b,x));
+const smooth=(a,b,x)=>{x=clamp((x-a)/(b-a));return x*x*(3-2*x);};
+const mix3=(a,b,t)=>a.map((v,i)=>v+(b[i]-v)*t);
+const norm=v=>{const l=Math.hypot(...v)||1;return v.map(x=>x/l);};
+const cross=(a,b)=>[
+a[1]*b[2]-a[2]*b[1],
+a[2]*b[0]-a[0]*b[2],
+a[0]*b[1]-a[1]*b[0]
+];
+const LIGHT=norm([-.42,.62,.78]);
+
+const PTS=[],HAIR=[],CONN=[],surfSamples=[];
+function put(a,p,c,v,seed,flag){a.push(...p,...c,...v,seed,flag);}
+
+function frame(center,axis){
+const Z=norm(axis);
+let X=cross([0,1,0],Z);
+if(Math.hypot(...X)<1e-3)X=[1,0,0];
+X=norm(X);
+const Y=cross(Z,X);
+return {
+pt:p=>[
+center[0]+X[0]*p[0]+Y[0]*p[1]+Z[0]*p[2],
+center[1]+X[1]*p[0]+Y[1]*p[1]+Z[1]*p[2],
+center[2]+X[2]*p[0]+Y[2]*p[1]+Z[2]*p[2]
+],
+dir:p=>[
+X[0]*p[0]+Y[0]*p[1]+Z[0]*p[2],
+X[1]*p[0]+Y[1]*p[1]+Z[1]*p[2],
+X[2]*p[0]+Y[2]*p[1]+Z[2]*p[2]
+]
+};
+}
+
+const C={
+red:[.73,.018,.075],redHi:[1,.17,.25],redDeep:[.30,.004,.035],
+pink:[.82,.19,.37],pinkHi:[1,.58,.70],pinkDeep:[.40,.035,.15],
+yellow:[.86,.58,.045],yellowHi:[1,.88,.30],yellowDeep:[.42,.25,.015],
+purple:[.31,.045,.57],purpleHi:[.68,.38,.90],purpleDeep:[.12,.012,.24],
+white:[.82,.79,.78],whiteHi:[1,.97,.94],whiteDeep:[.42,.34,.35],
+green:[.075,.22,.045],greenHi:[.32,.52,.16],vein:[.48,.62,.27],
+pollen:[.96,.66,.12]
+};
+
+const palette={
+red:[C.red,C.redHi,C.redDeep],
+pink:[C.pink,C.pinkHi,C.pinkDeep],
+yellow:[C.yellow,C.yellowHi,C.yellowDeep],
+purple:[C.purple,C.purpleHi,C.purpleDeep],
+white:[C.white,C.whiteHi,C.whiteDeep]
+};
+
+/* 3D CURVED TULIP PETAL */
+function petalSurface(o){
+const N=150;
+const R=new Float32Array(N+1);
+const Z=new Float32Array(N+1);
+
+for(let i=0;i<=N;i++){
+const u=i/N;
+R[i]=o.r0+o.L*(
+.13*Math.sin(u*Math.PI*.72)+
+.035*u-.055*Math.pow(u,3)
+);
+Z[i]=o.L*(u-.055*u*u);
+}
+
+const width=u=>o.W*
+Math.pow(Math.sin(Math.PI*Math.pow(clamp(u),.76)),.62)*
+(1-.12*u);
+
+function pos(u,v){
+u=clamp(u);
+const f=u*N,i=Math.min(N-1,f|0),t=f-i;
+const r=R[i]+(R[i+1]-R[i])*t;
+const z=Z[i]+(Z[i+1]-Z[i])*t;
+const w=width(u);
+
+const crownRoll=o.roll*Math.pow(u,4)*(1-v*v);
+const cup=-o.cup*w*v*v;
+const ridge=o.ridge*Math.cos(v*Math.PI*2)*Math.sin(Math.PI*u);
+const fine=o.ripple*Math.sin(u*o.freq+v*2.1+o.phase)*Math.sin(Math.PI*u);
+
+const across=v*w;
+const twist=o.twist*u*v*w*.16;
+const radial=r+cup+ridge+fine;
+const tang=across+twist;
+
+const ca=Math.cos(o.az),sa=Math.sin(o.az);
+
+return [
+ca*radial-sa*tang,
+sa*radial+ca*tang,
+z+crownRoll
+];
+}
+
+function inner(u){
+const a=o.az;
+return [-Math.cos(a),-Math.sin(a),.12];
+}
+return {pos,width,inner};
+}
+
+/* PETAL PARTICLES AND SURFACE DETAIL */
+function addPetal(fr,o,kind,count,hairs){
+const S=petalSurface(o);
+const pal=palette[kind];
+const specks=[];
+
+for(let i=0;i<(kind==="white"?0:65);i++){
+specks.push([
+rnd(.10,.68),rnd(-.82,.82),rnd(.003,.008)*o.L
+]);
+}
+
+for(let i=0;i<count;i++){
+const u=Math.pow(rand(),.82);
+const v=rnd(-1,1);
+const av=Math.abs(v);
+const P=S.pos(u,v);
+const e=.0035;
+
+const Pu=S.pos(u+e,v);
+const Pv=S.pos(u,v+e);
+
+let nl=norm(cross(
+[Pu[0]-P[0],Pu[1]-P[1],Pu[2]-P[2]],
+[Pv[0]-P[0],Pv[1]-P[1],Pv[2]-P[2]]
+));
+
+const ni=S.inner(u);
+if(nl[0]*ni[0]+nl[1]*ni[1]+nl[2]*ni[2]<0)
+nl=nl.map(x=>-x);
+
+let n=fr.dir(nl);
+const front=n[2]>0;
+if(!front)n=n.map(x=>-x);
+
+const W=fr.pt(P);
+
+let c=mix3(pal[0],pal[1],.10+.66*smooth(.12,.94,av));
+c=mix3(c,pal[2],.26*(1-smooth(.02,.52,u)));
+
+const fold=Math.pow(
+Math.max(0,Math.cos(v*Math.PI*2.7+u*1.5)),16
+);
+c=mix3(c,pal[1],fold*.16);
+
+c=mix3(c,[1,.92,.87],
+Math.max(smooth(.91,1,av)*.27,smooth(.94,1,u)*.30)
+);
+
+if(kind!=="white"&&front){
+for(const sp of specks){
+const du=(u-sp[0])*o.L;
+const dv=(v-sp[1])*S.width(u);
+if(du*du*.55+dv*dv<sp[2]*sp[2]){
+c=mix3(c,pal[2],.5);
+break;
+}
+}
+}
+
+const diff=Math.max(0,
+n[0]*LIGHT[0]+n[1]*LIGHT[1]+n[2]*LIGHT[2]
+);
+
+let sh=(.38+.86*diff)*
+(.70+.30*smooth(0,.35,u))*rnd(.88,1.12);
+
+if(rand()<.025)sh*=1.35;
+
+put(PTS,W,c.map(x=>Math.min(1,x*sh)),[0,0,0],rand(),0);
+
+if(i%14===0)surfSamples.push(W);
+}
+
+/* FINE PETAL EDGE FIBRES */
+for(let i=0;i<hairs;i++){
+const u=rnd(.78,.99);
+const v=rand()<.5?-1:1;
+const P=S.pos(u,v);
+const Q=S.pos(
+Math.min(1,u+rnd(.006,.022)),
+v*rnd(1.03,1.12)
+);
+
+let d=norm([
+Q[0]-P[0]+rnd(-.18,.18),
+Q[1]-P[1]+rnd(-.18,.18),
+Q[2]-P[2]+rnd(-.10,.10)
+]);
+
+const len=o.L*rnd(.008,.022);
+const W=fr.pt(P);
+const V=fr.dir(d).map(x=>x*len);
+const s=rand();
+
+put(HAIR,W,[.95,.73,.77],V,s,0);
+put(HAIR,W,[1,.96,.94],V,s,1);
+}
+}
+
+/* TULIP FLOWER */
+function addTulip(center,axis,L,kind,phase=0){
+const fr=frame(center,axis);
+const base=rnd(0,TAU)+phase;
+
+/* Six overlapping petals in two whorls */
+for(let ring=0;ring<2;ring++){
+for(let i=0;i<3;i++){
+
+const az=base+i*TAU/3+
+(ring?TAU/3:0)+rnd(-.045,.045);
+
+const inner=ring===1;
+
+addPetal(fr,{
+L:L*(inner?rnd(.88,.96):rnd(.96,1.04)),
+W:L*(inner?rnd(.275,.305):rnd(.30,.335)),
+r0:L*(inner?.045:.018),
+az,
+cup:rnd(.46,.62),
+ridge:L*rnd(.001,.004),
+ripple:L*rnd(.002,.006),
+freq:rnd(13,20),
+phase:rnd(0,TAU),
+twist:rnd(-.10,.10),
+roll:L*rnd(-.018,.018)
+},kind,inner?12500:14500,inner?130:170);
+
+}
+}
+addStamens(fr,L);
+}
+
+/* STAMENS */
+function addStamens(fr,L){
+const base=rnd(0,TAU);
+
+for(let i=0;i<6;i++){
+const a=base+i*TAU/6;
+const ca=Math.cos(a),sa=Math.sin(a);
+const len=L*rnd(.34,.43);
+
+for(let k=0;k<360;k++){
+const t=rand(),r=L*.018*t*t;
+const p=[ca*r,sa*r,L*.045+t*len];
+
+put(PTS,fr.pt(p),mix3([.72,.43,.08],C.pollen,t),[0,0,0],rand(),0);
+}
+
+const tip=[ca*L*.018,sa*L*.018,L*.045+len];
+
+for(let k=0;k<130;k++){
+const rr=L*.018*Math.sqrt(rand());
+const th=rnd(0,TAU);
+
+put(PTS,fr.pt([
+tip[0]+rr*Math.cos(th),
+tip[1]+rr*Math.sin(th),
+tip[2]+rnd(-.01,.01)*L
+]),[.95,rnd(.58,.78),.12],[0,0,0],rand(),0);
+}
+}
+
+/* CENTRAL PISTIL */
+for(let k=0;k<180;k++){
+const t=rand(),a=rnd(0,TAU),r=L*.012*t;
+
+put(PTS,fr.pt([
+r*Math.cos(a),r*Math.sin(a),L*(.08+.39*t)
+]),[.76,.72,.38],[0,0,0],rand(),0);
+}
+}
+
+/* LEAVES */
+function addLeaf(origin,axis,az,L){
+const fr=frame(origin,axis);
+
+const width=u=>L*.14*
+Math.pow(Math.sin(Math.PI*Math.pow(clamp(u),.78)),.68);
+
+function pos(u,v){
+const w=width(u);
+const ridge=L*.035*(1-v*v)*Math.sin(Math.PI*u);
+const curve=L*.13*u*u;
+const ca=Math.cos(az),sa=Math.sin(az);
+const x=v*w,y=curve+ridge;
+
+return [ca*x-sa*y,sa*x+ca*y,u*L];
+}
+
+for(let i=0;i<9000;i++){
+const u=Math.pow(rand(),.78);
+const v=rnd(-1,1);
+const p=fr.pt(pos(u,v));
+
+let c=mix3(C.green,C.greenHi,.24+.48*rand());
+c=mix3(c,C.vein,Math.pow(1-Math.abs(v),14)*.42);
+
+const sh=rnd(.78,1.12);
+
+put(PTS,p,c.map(x=>Math.min(1,x*sh)),[0,0,0],rand(),0);
+
+if(i%32===0)surfSamples.push(p);
+}
+
+for(let i=0;i<300;i++){
+const u=rand();
+put(PTS,fr.pt(pos(u,0)),[.40,.55,.20],[0,0,0],rand(),0);
+}
+}
+
+/* STEMS */
+function addStem(a,ctrl,b,rad){
+for(let i=0;i<5200;i++){
+const t=rand(),m=1-t,th=rnd(0,TAU);
+
+const c=[0,1,2].map(q=>
+m*m*a[q]+2*m*t*ctrl[q]+t*t*b[q]
+);
+
+const n=[Math.cos(th),0,Math.sin(th)];
+const p=[c[0]+n[0]*rad,c[1],c[2]+n[2]*rad];
+
+const sh=(.28+.72*Math.max(
+0,n[0]*LIGHT[0]+Math.abs(n[2])*LIGHT[2]
+))*rnd(.82,1.12);
+
+put(PTS,p,[.19*sh,.37*sh,.10*sh],[0,0,0],rand(),0);
+
+if(i%45===0)surfSamples.push(p);
+}
+}
+
+/* CLOSED TULIP BUD */
+function addBud(center,axis,L,kind){
+const fr=frame(center,axis);
+const pal=palette[kind];
+
+for(let i=0;i<10000;i++){
+const s=rand(),th=rnd(0,TAU);
+const rib=Math.cos(3*th);
+
+const r=.17*L*
+Math.pow(Math.sin(Math.PI*Math.pow(s,.72)),.8)*
+(1+.10*rib);
+
+const p=fr.pt([
+r*Math.cos(th),r*Math.sin(th),s*L
+]);
+
+let c=mix3(C.greenHi,pal[0],smooth(.08,.65,s));
+c=mix3(c,pal[1],smooth(.72,1,s)*.24);
+
+if(rib<-.75)c=mix3(c,C.green,.25);
+
+const sh=(.34+.78*Math.max(0,LIGHT[2]))*rnd(.84,1.14);
+
+put(PTS,p,c.map(x=>Math.min(1,x*sh)),[0,0,0],rand(),0);
+
+if(i%18===0)surfSamples.push(p);
+}
+}
+
+/* COMPLETE FLOWER ARRANGEMENT */
+function buildScene(){
+const root=[.10,-2.48,-.32];
+
+const flowers=[
+{c:[-.62,.76,.10],a:[-.70,.28,.64],L:1.18,kind:"red"},
+{c:[.58,.30,.22],a:[.32,.08,.94],L:1.22,kind:"pink"},
+{c:[-.55,-.83,.16],a:[-.38,-.46,.80],L:1.15,kind:"yellow"}
+];
+
+const bud={
+c:[.72,1.12,-.35],
+a:[.25,.94,.18],
+L:.78,
+kind:"purple"
+};
+
+for(const f of [...flowers,bud]){
+const ax=norm(f.a);
+const back=[
+f.c[0]-ax[0]*.68,
+f.c[1]-ax[1]*.68-.28,
+f.c[2]-ax[2]*.68
+];
+addStem(f.c,back,root,.032);
+}
+
+addLeaf([-.05,.48,-.30],[.18,.91,.28],.25,1.08);
+addLeaf([.08,-.28,-.28],[-.12,.91,.25],2.65,1.00);
+addLeaf([.18,-1.10,-.30],[.48,.68,.25],.15,1.02);
+addLeaf([-.38,-1.48,-.25],[-.48,.65,.28],3.15,.88);
+addLeaf([.48,.62,-.36],[.62,.58,.20],.42,.78);
+
+addBud(bud.c,bud.a,bud.L,bud.kind);
+
+for(const f of flowers)
+addTulip(f.c,f.a,f.L,f.kind,rnd(0,TAU));
+
+/* CONNECTION PARTICLES */
+const bins=new Map(),bh=.024;
+
+surfSamples.forEach((p,i)=>{
+const k=Math.floor(p[1]/bh);
+if(!bins.has(k))bins.set(k,[]);
+bins.get(k).push(i);
+});
+
+let made=0,guard=0;
+
+while(made<4800&&guard++<180000){
+const a=surfSamples[rand()*surfSamples.length|0];
+
+const row=bins.get(
+Math.floor(a[1]/bh)+(rand()*3|0)-1
+);
+
+if(!row)continue;
+
+const b=surfSamples[row[rand()*row.length|0]];
+const dx=Math.abs(a[0]-b[0]);
+
+if(dx<.28||dx>1.3)continue;
+
+const z=Math.min(a[2],b[2])-rnd(.20,.48);
+const g=rnd(.38,.82);
+const col=[g,g*.95,g*.97];
+
+put(CONN,[a[0],a[1],z],col,[0,0,0],rand(),0);
+put(CONN,[b[0],b[1],z],col,[0,0,0],rand(),0);
+
+made++;
+}
+}
+buildScene();
+
+/* WEBGL SHADERS */
+const VS=`
+attribute vec3 aPos,aCol,aVec;
+attribute vec2 aSF;
+uniform mat3 uR;
+uniform float uT,uF,uAsp,uPs,uAlpha,uBias,uHair;
+varying vec4 vC;
+
+vec3 flow(vec3 p,float t){
+return vec3(
+sin(p.y*1.9+t*.55)+.6*sin(p.z*3.1+p.x*1.3+t*.37),
+sin(p.x*2.2+t*.47+1.7)+.6*sin(p.z*2.7-t*.41+p.y*.9),
+sin(p.x*2.9+p.y*1.1+t*.43)+.6*sin(p.y*2.5-t*.52)
+);
+}
+
+void main(){
+float s=aSF.x,tip=aSF.y;
+vec3 p=aPos;
+
+p+=.042*flow(p,uT);
+p+=.011*flow(p*3.7+4.0,uT*1.9);
+
+p+=.0035*vec3(
+sin(uT*2.3+s*90.0),
+cos(uT*2.9+s*70.0),
+sin(uT*1.7+s*50.0)
+);
+
+vec3 hv=aVec*uHair*(.7+.5*sin(uT*1.4+s*40.0));
+
+hv+=length(aVec)*.32*vec3(
+sin(uT*2.1+s*61.0),
+cos(uT*1.7+s*47.0),
+sin(uT*1.3+s*29.0)
+);
+
+p+=tip*hv;
+
+vec3 q=uR*p;
+float w=6.0-q.z;
+
+gl_Position=vec4(
+q.x*uF/uAsp,
+(q.y+.22)*uF,
+(-q.z*.15-uBias)*w,
+w
+);
+
+gl_PointSize=uPs*6.0/w;
+vC=vec4(aCol,uAlpha*(1.0-.45*tip));
+}`;
+
+const FS=`
+precision mediump float;
+varying vec4 vC;
+void main(){gl_FragColor=vC;}
+`;
+
+function sh(type,src){
+const s=gl.createShader(type);
+gl.shaderSource(s,src);
+gl.compileShader(s);
+if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))
+throw new Error(gl.getShaderInfoLog(s));
+return s;
+}
+
+const prog=gl.createProgram();
+
+gl.attachShader(prog,sh(gl.VERTEX_SHADER,VS));
+gl.attachShader(prog,sh(gl.FRAGMENT_SHADER,FS));
+gl.linkProgram(prog);
+
+if(!gl.getProgramParameter(prog,gl.LINK_STATUS))
+throw new Error(gl.getProgramInfoLog(prog));
+
+gl.useProgram(prog);
+
+const loc={};
+for(const n of ["aPos","aCol","aVec","aSF"])
+loc[n]=gl.getAttribLocation(prog,n);
+
+const U={};
+for(const n of ["uR","uT","uF","uAsp","uPs","uAlpha","uBias","uHair"])
+U[n]=gl.getUniformLocation(prog,n);
+
+function buf(arr){
+const b=gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER,b);
+gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(arr),gl.STATIC_DRAW);
+return {b,n:arr.length/11};
+}
+
+const B={
+pts:buf(PTS),
+hair:buf(HAIR),
+conn:buf(CONN)
+};
+
+function bind(o){
+gl.bindBuffer(gl.ARRAY_BUFFER,o.b);
+const S=44;
+
+gl.enableVertexAttribArray(loc.aPos);
+gl.vertexAttribPointer(loc.aPos,3,gl.FLOAT,false,S,0);
+
+gl.enableVertexAttribArray(loc.aCol);
+gl.vertexAttribPointer(loc.aCol,3,gl.FLOAT,false,S,12);
+
+gl.enableVertexAttribArray(loc.aVec);
+gl.vertexAttribPointer(loc.aVec,3,gl.FLOAT,false,S,24);
+
+gl.enableVertexAttribArray(loc.aSF);
+gl.vertexAttribPointer(loc.aSF,2,gl.FLOAT,false,S,36);
+}
+
+/* INTERACTION AND 3D ROTATION */
+let W,H;
+
+function resize(){
+const dpr=Math.min(devicePixelRatio||1,2);
+W=innerWidth;
+H=innerHeight;
+cv.width=W*dpr;
+cv.height=H*dpr;
+gl.viewport(0,0,cv.width,cv.height);
+}
+
+addEventListener("resize",resize);
+resize();
+
+const mouse={x:0,y:0,tx:0,ty:0};
+
+addEventListener("pointermove",e=>{
+mouse.tx=e.clientX/W*2-1;
+mouse.ty=e.clientY/H*2-1;
+});
+
+let paused=false,t=0,last=performance.now();
+
+addEventListener("keydown",e=>{
+if(e.code==="Space"){
+paused=!paused;
+e.preventDefault();
+}
+});
+
+function frameLoop(now){
+const dt=Math.min(.05,(now-last)/1000);
+last=now;
+
+if(!paused)t+=dt;
+
+mouse.x+=(mouse.tx-mouse.x)*.05;
+mouse.y+=(mouse.ty-mouse.y)*.05;
+
+const ay=Math.sin(t*.23)*.10+mouse.x*.28;
+const ax=Math.sin(t*.17+1)*.04+mouse.y*.16;
+
+const cy=Math.cos(ay),sy=Math.sin(ay);
+const cx=Math.cos(ax),sx=Math.sin(ax);
+
+const R=[
+cy,sx*sy,-cx*sy,
+0,cx,sx,
+sy,-sx*cy,cx*cy
+];
+
+const asp=cv.width/cv.height;
+
+gl.depthMask(true);
+gl.clearColor(0,0,0,1);
+gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+
+gl.enable(gl.DEPTH_TEST);
+gl.depthFunc(gl.LEQUAL);
+
+gl.uniformMatrix3fv(U.uR,false,R);
+gl.uniform1f(U.uT,t);
+gl.uniform1f(U.uAsp,asp);
+
+gl.uniform1f(U.uF,Math.min(6/2.15,6*asp/1.95));
+
+gl.uniform1f(
+U.uPs,
+Math.max(1.6,Math.min(cv.height,cv.width*1.2)/900*2.5)
+);
+
+gl.uniform1f(U.uHair,1+.45*Math.sin(t*.55));
+
+gl.disable(gl.BLEND);
+gl.depthMask(true);
+gl.uniform1f(U.uAlpha,1);
+gl.uniform1f(U.uBias,0);
+
+bind(B.pts);
+gl.drawArrays(gl.POINTS,0,B.pts.n);
+
+gl.enable(gl.BLEND);
+gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);
+gl.depthMask(false);
+
+gl.uniform1f(U.uAlpha,.18);
+bind(B.conn);
+gl.drawArrays(gl.LINES,0,B.conn.n);
+
+gl.uniform1f(U.uAlpha,.68);
+gl.uniform1f(U.uBias,.004);
+
+bind(B.hair);
+gl.drawArrays(gl.LINES,0,B.hair.n);
+
+requestAnimationFrame(frameLoop);
+}
+
+requestAnimationFrame(frameLoop);
+</script>
+</body>
+</html>
